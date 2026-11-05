@@ -1,7 +1,5 @@
 # coding: utf-8
-"""
-OnedataFS PyFilesystem implementation.
-"""
+"""OnedataFS PyFilesystem implementation."""
 
 from __future__ import absolute_import
 from __future__ import print_function
@@ -9,102 +7,82 @@ from __future__ import unicode_literals
 
 __author__ = "Bartek Kryza"
 __copyright__ = "Copyright (C) 2019 ACK CYFRONET AGH"
-__license__ = "This software is released under the MIT license cited in " \
-              "LICENSE.txt"
+__license__ = (
+    "This software is released under the MIT license cited in LICENSE.txt"
+)
 
 __all__ = ["OnedataFS"]
 
-import contextlib
-from datetime import datetime
 import io
-import itertools
-import os
-from ssl import SSLError
-import tempfile
-import threading
-import mimetypes
-import onedatafs
 import stat
+import threading
+
+from fs.base import FS
+from fs.constants import DEFAULT_CHUNK_SIZE
+from fs.enums import ResourceType, Seek
+from fs.errors import DestinationExists, DirectoryExists
+from fs.errors import DirectoryExpected, DirectoryNotEmpty
+from fs.errors import FileExists, FileExpected
+from fs.errors import RemoveRootError, ResourceInvalid, ResourceNotFound
+from fs.info import Info
+from fs.iotools import line_iterator
+from fs.mode import Mode
+from fs.path import basename, dirname
+from fs.permissions import Permissions
+from fs.subfs import SubFS
 
 import six
-from six import text_type
 
-from fs import ResourceType
-from fs import Seek
-from fs.iotools import line_iterator
-from fs.constants import DEFAULT_CHUNK_SIZE
-from fs.permissions import Permissions
-from fs.base import FS
-from fs.info import Info
-from fs import errors
-from fs.mode import Mode
-from fs.subfs import SubFS
-from fs.path import basename, dirname, forcedir, join, normpath, relpath
-from fs.time import datetime_to_epoch
+import onedatafs # noqa
+
+from ._util import ensure_unicode, info_to_stat, stat_to_permissions, to_ascii
 
 
-def statToPermissions(attr):
+class OnedataSubFS(SubFS):
     """
-    Convert PyFilesystem Info instance `attr` to permissions
-    string.
+    Subdirectory filesystem for OnedataFS.
 
-    :param Info attr: The PyFilesystem Info instance.
+    Provides a subclass of SubFS delegating custom OnedataFS methods to
+    SubFS delegate.
     """
 
-    # 'other' permissions
-    other = ''
-    other += 'r' if stat.S_IROTH & attr.mode else '-'
-    other += 'w' if stat.S_IWOTH & attr.mode else '-'
-    other += 'x' if stat.S_IXOTH & attr.mode else '-'
+    def listxattr(self, path):
+        """Call :func:`~OnedataFS.listxattr`."""
+        # type: (Text) -> list
 
-    # 'group' permission
-    group = ''
-    group += 'r' if stat.S_IRGRP & attr.mode else '-'
-    group += 'w' if stat.S_IWGRP & attr.mode else '-'
-    group += 'x' if stat.S_IXGRP & attr.mode else '-'
+        return self.delegate_fs().listxattr(self.delegate_path(path)[1])
 
-    # 'user' permission
-    user = ''
-    user += 'r' if stat.S_IRUSR & attr.mode else '-'
-    user += 'w' if stat.S_IWUSR & attr.mode else '-'
-    user += 'x' if stat.S_IXUSR & attr.mode else '-'
+    def getxattr(self, path, name):
+        """Call :func:`~OnedataFS.getxattr`."""
+        # type: (Text, Text) -> Text
 
-    sticky = stat.S_ISVTX & attr.mode
-    setuid = stat.S_ISUID & attr.mode
-    setguid = stat.S_ISGID & attr.mode
+        return self.delegate_fs().getxattr(self.delegate_path(path)[1], name)
 
-    return Permissions(user=user, group=group, other=other, sticky=sticky,
-                       setuid=setuid, setguid=setguid)
+    def setxattr(self, path, name, value):
+        """Call :func:`~OnedataFS.setxattr`."""
+        # type: (Text, Text, bytes) -> None
 
+        return self.delegate_fs().setxattr(
+            self.delegate_path(path)[1], name, value)
 
-def ensureUnicode(path):
-    """
-    Makes sure that the value is in Unicode. On Python 2, it means
-    converting the `str` instance to `unicode` instance.
+    def removexattr(self, path, name):
+        """Call :func:`~OnedataFS.removexattr`."""
+        # type: (Text, Text) -> None
 
-    :param path str: The string to convert to Unicode.
-    """
+        return self.delegate_fs().removexattr(self.delegate_path(path)[1], name)
 
-    if six.PY2:
-        if isinstance(path, str):
-            return unicode(path)
-    return path
+    def location(self, path):
+        """Call :func:`~OnedataFS.location`."""
+        # type: (Text) -> dict
 
-
-def toAscii(path):
-    """
-    Converts unicode instance to ascii.
-
-    :param path str: The string to convert to ascii
-    """
-
-    return path.encode('ascii', 'replace')
+        return self.delegate_fs().location(self.delegate_path(path)[1])
 
 
 class OnedataFile(io.RawIOBase):
     """
-    This class is a wrapper over OnedataFS file handle. As long
-    as an instance of the class is references, the file is
+    Wrapper over OnedataFS file handle.
+
+    As long as an instance of the class is referenced, the file is
     considered opened, including all buffers allocated by it internally.
 
     The handle can be explicitly closed using `close()` method.
@@ -134,9 +112,7 @@ class OnedataFile(io.RawIOBase):
         self._lock = threading.Lock()
 
     def __repr__(self):
-        """
-        Returns unique representation of the file handle
-        """
+        """Return unique representation of the file handle."""
         # type: () -> str
 
         _repr = "<onedatafile {!r} {!r}>"
@@ -144,7 +120,7 @@ class OnedataFile(io.RawIOBase):
 
     def close(self):
         """
-        Closes the file handle.
+        Close the file handle.
 
         This operation may invoke flushing of internal buffers.
         """
@@ -158,17 +134,13 @@ class OnedataFile(io.RawIOBase):
                     super(OnedataFile, self).close()
 
     def tell(self):
-        """
-        Return current position in the file.
-        """
+        """Return current position in the file."""
         # type: () -> int
 
         return self.pos
 
     def readable(self):
-        """
-        True if the file was opened for reading
-        """
+        """Return True if the file was opened for reading."""
         # type: () -> bool
 
         return self.mode.reading
@@ -197,15 +169,35 @@ class OnedataFile(io.RawIOBase):
                     read_size = min(DEFAULT_CHUNK_SIZE, remaining)
 
                 chunk = self.handle.read(self.pos, read_size)
-                if chunk == b"":
+                if not chunk:
                     break
                 chunks.append(chunk)
                 self.pos += len(chunk)
                 remaining -= len(chunk)
-        return b"".join(chunks)
+
+        return b''.join(chunks)
+
+    def readinto(self, buf):
+        """
+        Read from the file into the buffer.
+
+        Read `len(buf)` bytes from the file starting from current position
+        and place the data in the `buf` buffer.
+
+        :param bytearray buf: Buffer where the read data will be stored.
+        """
+        # type: (bytes) -> int
+
+        data = self.read(len(buf))
+        bytes_read = len(data)
+        buf[:len(data)] = data
+
+        return bytes_read
 
     def readline(self, size=-1):
         """
+        Read a single line from file.
+
         Read `size` bytes from the file starting from current position
         in the file until the end of the line.
 
@@ -225,7 +217,7 @@ class OnedataFile(io.RawIOBase):
 
         :param int hint: Number of lines to read.
         """
-        # type: (int) -> List[bytes]
+        # type: (int) -> [bytes]
 
         lines = []
         size = 0
@@ -237,16 +229,14 @@ class OnedataFile(io.RawIOBase):
         return lines
 
     def writable(self):
-        """
-        True if the file was opened for writing.
-        """
+        """Return True if the file was opened for writing."""
         # type: () -> bool
 
         return self.mode.writing
 
     def write(self, data):
         """
-        Write `data` to file starting from current position in the file
+        Write `data` to file starting from current position in the file.
 
         :param bytes data: Data to write to the file
         """
@@ -255,8 +245,17 @@ class OnedataFile(io.RawIOBase):
         if not self.mode.writing:
             raise IOError("File not open for writing")
 
+        if hasattr(data, '__pyx_getbuffer'):
+            data = memoryview(data)
+
+        if isinstance(data, memoryview):
+            data = data.tobytes()
+
         with self._lock:
-            self.handle.write(data, self.pos)
+            if six.PY2 and isinstance(data, unicode):  # noqa
+                self.handle.write(data.encode("utf-8"), self.pos)
+            else:
+                self.handle.write(data, self.pos)
             self.pos += len(data)
 
         return len(data)
@@ -264,6 +263,7 @@ class OnedataFile(io.RawIOBase):
     def writelines(self, lines):
         """
         Write `lines` to file starting at the current position in the file.
+
         The elements of `lines` list do not need to contain new line
         characters.
 
@@ -286,14 +286,16 @@ class OnedataFile(io.RawIOBase):
         # type: (Optional[int]) -> int
 
         if size is None:
-            size = 0
-        self.odfs.truncate(self.path, size)
-        return size
+            size = self.pos
+
+        _path = self.path.encode("ascii", "replace")
+
+        self.odfs.truncate(_path, size)
+
+        return self.odfs.stat(_path).size
 
     def seekable(self):
-        """
-        True if the file is seekable.
-        """
+        """Return `True` if the file is seekable."""
         # type: () -> bool
 
         return True
@@ -307,14 +309,29 @@ class OnedataFile(io.RawIOBase):
 
         :param int pos: New position in the file.
         """
-        # type: (int, SupportsInt) -> int
+        # type: (SupportsInt, SupportsInt) -> int
 
         _whence = int(whence)
+        _pos = int(pos)
         if _whence not in (Seek.set, Seek.current, Seek.end):
             raise ValueError("invalid value for whence")
 
+        if _whence == Seek.current or _whence == Seek.set:
+            if _pos < 0:
+                raise ValueError("Negative seek position {}".format(_pos))
+        elif _whence == Seek.end:
+            if _pos > 0:
+                raise ValueError("Positive seek position {}".format(_pos))
+
         with self._lock:
-            self.pos = pos
+            if _whence == Seek.set:
+                self.pos = _pos
+            if _whence == Seek.current:
+                self.pos = self.pos + _pos
+            if _whence == Seek.end:
+                _path = self.path.encode("ascii", "replace")
+                size = self.odfs.stat(_path).size
+                self.pos = size + _pos
 
         return self.tell()
 
@@ -322,8 +339,10 @@ class OnedataFile(io.RawIOBase):
 @six.python_2_unicode_compatible
 class OnedataFS(FS):
     """
-    Construct a `Onedata <https://onedata.org>` filesystem for
-    `PyFilesystem <https://pyfilesystem.org>`_
+    Implementation of Onedata virtual filesystem for PyFilesystem.
+
+    Implementation of `Onedata <https://onedata.org>` filesystem for
+    `PyFilesystem <https://pyfilesystem.org>`.
     """
 
     _meta = {
@@ -337,22 +356,24 @@ class OnedataFS(FS):
     }
 
     def __init__(
-            self,
-            host,
-            token,
-            port=443,
-            space=[],
-            space_id=[],
-            insecure=False,
-            force_proxy_io=False,
-            force_direct_io=False,
-            no_buffer=False,
-            io_trace_log=False,
-            provider_timeout=30,
-            log_dir = None
+        self,
+        host,  # type: Text
+        token,  # type: Text
+        port=443,  # type: int
+        space=[],  # type: [Text]
+        space_id=[],  # type: [Text]
+        insecure=False,  # type: bool
+        force_proxy_io=False,  # type: bool
+        force_direct_io=False,  # type: bool
+        no_buffer=False,  # type: bool
+        provider_timeout=30,  # type: int
+        metadata_cache_size=5000000,  # type: int
+        drop_dir_cache_after=300,  # type: int
+        log_level=0,  # type: int
+        cli_args=""  # type: Text
     ):
         """
-        OnedataFS constructor.
+        Onedata client OnedataFS constructor.
 
         `OnedataFS` instance maintains an active connection pool to the
         Oneprovider specified in the `host` parameter as long as it
@@ -363,29 +384,33 @@ class OnedataFS(FS):
         :param str token: The Onedata user access token
         :param int port: The Onedata Oneprovider port
         :param list space: The list of space names which should be opened.
-                        By default, all spaces are opened.
+                           By default, all spaces are opened.
         :param list space_id: The list of space id's which should be opened.
-                            By default, all spaces are opened.
-        :param bool insecure: When `True`, allow connecting to Oneproviders without
-                            valid SSL certificate.
-        :param bool force_proxy_io: When `True`, forces all data transfers to go
-                                    via Oneproviders.
-        :param bool force_direct_io: When `True`, forces all data transfers to go
-                                    directly via the target storage API. If storage
-                                    is not available, for instance due to network
-                                    firewalls, error will be returned for all
-                                    `read` and `write` operations
-        :param bool no_buffer: When `True`, disable all internal buffering in the
-                            OnedataFS
-        :param bool io_trace_log: When `True`, the OnedataFS will log all requests
-                                in a CSV file in the directory specified by
-                                `log_dir`
+                              By default, all spaces are opened.
+        :param bool insecure: When `True`, allow connecting to Oneproviders
+                              without valid SSL certificate.
+        :param bool force_proxy_io: When `True`, forces all data transfers to
+                                    go via Oneproviders.
+        :param bool force_direct_io: When `True`, forces all data transfers to
+                                     go directly via the target storage API. If
+                                     storage is not available, for instance due
+                                     to network firewalls, error will
+                                     be returned for all `read` and `write`
+                                     operations.
+        :param bool no_buffer: When `True`, disable all internal buffering in
+                               the OnedataFS.
         :param int provider_timeout: Specifies the timeout for waiting for
-                                    Oneprovider responses, in seconds.
-        :param str log_dir: Path in the filesystem, where internal OnedataFS logs
-                            should be stored. When `None`, no logging will be
-                            generated.
+                                     Oneprovider responses, in seconds.
+        :param int metadata_cache_size: The maximum number of file attribute
+                                        cache entries.
+        :param int drop_dir_cache_after: Time in seconds after stale
+                                         directories should be purged
+                                         from metadata cache.
+        :param int log_level: Logging verbosity.
+        :param str cli_args: Other oneclient arguments specified as on
+                             command line.
         """
+        # type: (...) -> OnedataFS
 
         self._host = host
         self._token = token
@@ -396,43 +421,61 @@ class OnedataFS(FS):
         self._force_proxy_io = force_proxy_io
         self._force_direct_io = force_direct_io
         self._no_buffer = no_buffer
-        self._io_trace_log = io_trace_log
         self._provider_timeout = provider_timeout
+        self._metadata_cache_size = metadata_cache_size
+        self._drop_dir_cache_after = drop_dir_cache_after
+        self._log_level = log_level
+        self._cli_args = cli_args
+
         self._tlocal = threading.local()
 
         self._odfs = onedatafs.OnedataFS(
             self._host,
             self._token,
+            space=self._space,
+            space_id=self._space_id,
             insecure=self._insecure,
             force_proxy_io=self._force_proxy_io,
             force_direct_io=self._force_direct_io,
-            space=self._space,
-            space_id=self._space_id,
             no_buffer=self._no_buffer,
-            io_trace_log=self._io_trace_log,
-            provider_timeout=self._provider_timeout)
+            port=self._port,
+            provider_timeout=self._provider_timeout,
+            metadata_cache_size=self._metadata_cache_size,
+            drop_dir_cache_after=self._drop_dir_cache_after,
+            log_level=self._log_level,
+            cli_args=str(self._cli_args),
+        )
 
         super(OnedataFS, self).__init__()
 
     def __repr__(self):
-        """
-        Return unique representation of the OnedataFS instance.
-        """
+        """Return unique representation of the OnedataFS instance."""
         # type: () -> Text
 
         return self.__str__()
 
     def __str__(self):
-        """
-        Return unique representation of the OnedataFS instance.
-        """
+        """Return unique representation of the OnedataFS instance."""
         # type: () -> Text
 
-        return "<onedatafs '{}:{}/{}'>".format(self._host, self._port,
-                                               self.session_id())
+        return "<onedatafs '{}:{}/{}'>".format(
+            self._host, self._port, self.session_id()
+        )
+
+    def close(self):
+        """
+        Close the OnedataFS instance.
+
+        This operation may invoke flushing of internal buffers.
+        """
+        # type: () -> None
+
+        self._odfs.close()
 
     def session_id(self):
         """
+        Get Onedata session id.
+
         Return unique session id representing the connection with
         Oneprovider.
         """
@@ -442,17 +485,19 @@ class OnedataFS(FS):
 
     def isdir(self, path):
         """
+        Check if directory exists under `path`.
+
         Returns `True` when the resource under `path` is an existing directory
 
         :param str path: Path pointing to a file or directory.
         """
         # type: (Text) -> bool
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         _path = self.validatepath(path)
         try:
             return self.getinfo(_path).is_dir
-        except errors.ResourceNotFound:
+        except ResourceNotFound:
             return False
 
     def getinfo(self, path, namespaces=None):
@@ -465,21 +510,25 @@ class OnedataFS(FS):
         """
         # type: (Text, list) -> bool
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         self.check()
         namespaces = namespaces or ()
-        _path = self.validatepath(path).encode('ascii', 'replace')
+        path = self.validatepath(path)
+        _path = path.encode("ascii", "replace") if six.PY2 else path
 
         try:
             attr = self._odfs.stat(_path)
-        except RuntimeError as error:
-            if error.message == 'No such file or directory':
-                raise errors.ResourceNotFound(path)
-            raise error
+        except RuntimeError:
+            raise ResourceNotFound(path)
 
-        info = {"basic": {
-            "name": basename(_path),
-            "is_dir": stat.S_ISDIR(attr.mode)}}
+        # `info` must be JSON serializable dictionary, so all
+        # values must be valid JSON types
+        info = {
+            "basic": {
+                "name": basename(_path),
+                "is_dir": stat.S_ISDIR(attr.mode),
+            }
+        }
 
         rt = ResourceType.unknown
         if stat.S_ISREG(attr.mode):
@@ -493,16 +542,39 @@ class OnedataFS(FS):
             "size": attr.size,
             "uid": attr.uid,
             "gid": attr.gid,
-            "type": rt}
+            "type": int(rt),
+        }
 
         info["access"] = {
             "uid": attr.uid,
             "gid": attr.gid,
-            "permissions": statToPermissions(attr)}
+            "permissions": stat_to_permissions(attr).dump(),
+        }
 
         return Info(info)
 
-    def openbin(self, path, mode="r", buffering=-1, **options):
+    def opendir(self, path):
+        """
+        Open directory.
+
+        Opens a directory and returns a SubOnedataFS object representing
+        its contents.
+
+        :param path: path to directory to open
+        :type path: string
+        """
+        # type: (Text) -> OnedataSubFS
+
+        path = ensure_unicode(path)
+
+        if not self.exists(path):
+            raise ResourceNotFound(path)
+        if not self.isdir(path):
+            raise ResourceInvalid(
+                "Path {} should reference a directory".format(path,))
+        return OnedataSubFS(self, path)
+
+    def openbin(self, path, mode="rb", buffering=-1, **options):
         """
         Open file under `path` in binary mode.
 
@@ -514,27 +586,35 @@ class OnedataFS(FS):
         """
         # type: (Text, Text, int, **Any) -> BinaryIO
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         _mode = Mode(mode)
         _mode.validate_bin()
-        _path = toAscii(self.validatepath(path))
+        _path = to_ascii(self.validatepath(path))
+        seek = 0
 
         with self._lock:
             try:
-                info = self.getinfo(path)
-            except errors.ResourceNotFound:
+                info = self.getinfo(path, namespaces=['details'])
+                seek = info.size
+            except ResourceNotFound:
                 if _mode.reading:
-                    raise errors.ResourceNotFound(path)
-                if _mode.writing and not self.isdir(dirname(_path)):
-                    raise errors.ResourceNotFound(path)
+                    raise ResourceNotFound(path)
+                if _mode.writing and not self.isdir(dirname(path)):
+                    raise ResourceNotFound(path)
             else:
                 if info.is_dir:
-                    raise errors.FileExpected(path)
+                    raise FileExpected(path)
                 if _mode.exclusive:
-                    raise errors.FileExists(path)
-            # TODO support mode
+                    raise FileExists(path)
+                if _mode.truncate:
+                    self._odfs.truncate(_path, 0)
+
             handle = self._odfs.open(_path)
-            onedata_file = OnedataFile(self._odfs, handle, path, mode)
+            onedata_file = OnedataFile(self._odfs, handle, path,
+                                       _mode.to_platform_bin())
+            if _mode.appending:
+                onedata_file.seek(seek)
+
         return onedata_file  # type: ignore
 
     def listdir(self, path):
@@ -547,12 +627,20 @@ class OnedataFS(FS):
         """
         # type: (Text) -> list
 
-        path = ensureUnicode(path)
-        _path = toAscii(self.validatepath(path))
+        path = ensure_unicode(path)
+
+        if not self.exists(path):
+            raise ResourceNotFound(path)
+
+        if self.isfile(path):
+            raise DirectoryExpected(path)
+
+        _path = to_ascii(self.validatepath(path))
 
         _directory = set()
         offset = 0
         batch_size = 2500
+        d = self._odfs.opendir(_path)
         batch = self._odfs.readdir(_path, batch_size, offset)
 
         while True:
@@ -560,11 +648,12 @@ class OnedataFS(FS):
                 break
 
             for dir_entry in batch:
-                _directory.add(dir_entry)
+                _directory.add(ensure_unicode(dir_entry))
 
             offset += len(batch)
             batch = self._odfs.readdir(_path, batch_size, offset)
 
+        self._odfs.releasedir(_path, d)
         return list(_directory)
 
     def makedir(self, path, permissions=None, recreate=False):
@@ -577,19 +666,20 @@ class OnedataFS(FS):
         """
         # type: (Text, Permissions, bool) -> SubFS
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         self.check()
-        _path = toAscii(self.validatepath(path))
+        _path = to_ascii(self.validatepath(path))
 
-        if not self.isdir(dirname(_path)):
-            raise errors.ResourceNotFound(path)
+        if self.exists(path) and not recreate:
+            raise DirectoryExists(path)
+
+        if not self.isdir(dirname(path)):
+            raise ResourceNotFound(path)
 
         if permissions is None:
-            permissions = Permissions(user='rwx', group='r-x', other='r-x')
+            permissions = Permissions(user="rwx", group="rwx", other="r-x")
 
-        try:
-            self.getinfo(path)
-        except errors.ResourceNotFound:
+        if not self.exists(path):
             self._odfs.mkdir(_path, permissions.mode)
 
         return SubFS(self, path)
@@ -602,26 +692,29 @@ class OnedataFS(FS):
         """
         # type: (Text) -> None
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         self.check()
-        _path = toAscii(self.validatepath(path))
+        _path = to_ascii(self.validatepath(path))
         info = self.getinfo(path)
         if info.is_dir:
-            raise errors.FileExpected(path)
+            raise FileExpected(path)
         self._odfs.unlink(_path)
 
     def isempty(self, path):
         """
-        Return `True` when directory is empty
+        Check if directory is empty.
+
+        Returns `True` when directory under `path` is empty.
 
         :param str path: Path pointing to a directory.
         """
         # type: (Text) -> bool
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         self.check()
-        _path = toAscii(self.validatepath(path))
-        return self._odfs.readdir(_path, 1, 0)
+        _path = to_ascii(self.validatepath(path))
+
+        return len(self._odfs.readdir(_path, 2, 0)) == 0
 
     def removedir(self, path):
         """
@@ -633,18 +726,23 @@ class OnedataFS(FS):
         """
         # type: (Text) -> None
 
-        path = ensureUnicode(path)
+        path = ensure_unicode(path)
         self.check()
-        _path = toAscii(self.validatepath(path))
+        _path = to_ascii(self.validatepath(path))
         if _path == "/":
-            raise errors.RemoveRootError()
+            raise RemoveRootError()
         info = self.getinfo(path)
         if not info.is_dir:
-            raise errors.DirectoryExpected(path)
+            raise DirectoryExpected(path)
         if not self.isempty(path):
-            raise errors.DirectoryNotEmpty(path)
+            raise DirectoryNotEmpty(path)
 
-        self._odfs.unlink(_path)
+        try:
+            self._odfs.unlink(_path)
+        except RuntimeError as error:
+            if str(error) == "Directory not empty":
+                raise DirectoryNotEmpty(path)
+            raise error
 
     def setinfo(self, path, info):
         """
@@ -655,11 +753,17 @@ class OnedataFS(FS):
         """
         # type: (Text, Info) -> None
 
-        path = ensureUnicode(path)
-        # TODO
-        self.getinfo(path)
+        if not self.exists(path):
+            raise ResourceNotFound(path)
 
-    def move(self, src_path, dst_path, overwrite=False):
+        path = ensure_unicode(path)
+        _path = to_ascii(self.validatepath(path))
+
+        stat, to_set = info_to_stat(info)
+
+        self._odfs.setattr(_path, stat, to_set)
+
+    def move(self, src_path, dst_path, overwrite=False, preserve_time=False):
         """
         Rename file from `src_path` to `dst_path`.
 
@@ -667,27 +771,40 @@ class OnedataFS(FS):
         :param str dst_path: The new file path
         :param bool overwrite: When `True`, existing file at `dst_path` will be
                                replaced by contents of file at `src_path`
+        :param bool preserve_time: If `True`, try to preserve mtime of the
+                                   resources (defaults to `False`).
         """
-        # type: (Text, Text, bool) -> None
+        # type: (Text, Text, bool, bool) -> None
 
-        src_path = ensureUnicode(src_path)
-        dst_path = ensureUnicode(dst_path)
+        if not self.exists(src_path):
+            raise ResourceNotFound(src_path)
+
+        if dirname(dst_path) and not self.exists(dirname(dst_path)):
+            raise ResourceNotFound(src_path)
+
+        if self.isdir(src_path):
+            raise FileExpected(src_path)
 
         if not overwrite and self.exists(dst_path):
-            raise errors.FileExists(dst_path)
+            raise DestinationExists(dst_path)
 
-        self._odfs.rename(toAscii(src_path), toAscii(dst_path))
+        src_path = ensure_unicode(src_path)
+        dst_path = ensure_unicode(dst_path)
+
+        self._odfs.rename(to_ascii(src_path), to_ascii(dst_path))
 
     def listxattr(self, path):
         """
-        Returns the list of extended attributes on a file
+        Get extended attribute names.
+
+        Returns the list of extended attribute names attached to a file.
 
         :param str path: Path pointing to a file or directory.
         """
         # type: (Text) -> list
 
-        path = ensureUnicode(path)
-        _path = toAscii(path)
+        path = ensure_unicode(path)
+        _path = to_ascii(path)
 
         self.getinfo(path)
 
@@ -700,7 +817,9 @@ class OnedataFS(FS):
 
     def getxattr(self, path, name):
         """
-        Return the value of extended attribute with `name` from file
+        Get value of an extended attribute.
+
+        Returns the value of extended attribute with `name` from file
         or directory at `path`.
 
         :param str path: Path pointing to a file or directory.
@@ -708,9 +827,9 @@ class OnedataFS(FS):
         """
         # type: (Text, Text) -> Text
 
-        path = ensureUnicode(path)
-        _path = toAscii(path)
-        _name = toAscii(name)
+        path = ensure_unicode(path)
+        _path = to_ascii(path)
+        _name = to_ascii(name)
 
         self.getinfo(path)
 
@@ -718,6 +837,8 @@ class OnedataFS(FS):
 
     def setxattr(self, path, name, value):
         """
+        Set an extended attribute.
+
         Set the value of extended attribute with `name` from file
         or directory at `path` to `value`.
 
@@ -727,27 +848,29 @@ class OnedataFS(FS):
         """
         # type: (Text, Text, bytes) -> None
 
-        path = ensureUnicode(path)
-        _path = toAscii(path)
-        _name = toAscii(name)
+        path = ensure_unicode(path)
+        _path = to_ascii(path)
+        _name = to_ascii(name)
 
         self.getinfo(path)
 
-        return self._odfs.getxattr(_path, _name)
+        return self._odfs.setxattr(_path, _name, value)
 
     def removexattr(self, path, name):
         """
-        Remove an extended attribute with `name` from file
-        or directory at `path`.
+        Remove an extended attribute.
+
+        Removes an extended attribute with `name` from file or directory at
+        `path`.
 
         :param str path: Path pointing to a file or directory.
         :param str name: Name of the extended attribute.
         """
         # type: (Text, Text) -> None
 
-        path = ensureUnicode(path)
-        _path = toAscii(path)
-        _name = toAscii(name)
+        path = ensure_unicode(path)
+        _path = to_ascii(path)
+        _name = to_ascii(name)
 
         self.getinfo(path)
 
@@ -755,7 +878,9 @@ class OnedataFS(FS):
 
     def location(self, path):
         """
-        Return the location map which provides information on which
+        Return file block location map.
+
+        Returns the location map which provides information on which
         blocks of the file are replicated to the storage of the
         Oneprovider to which the OnedataFS is currently connected to.
 
@@ -771,5 +896,5 @@ class OnedataFS(FS):
         """
         # type: (Text) -> dict
 
-        _path = toAscii(path)
+        _path = to_ascii(path)
         return self._odfs.location_map(_path)
